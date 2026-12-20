@@ -548,7 +548,7 @@ static void testCustomerAccountsAndOrderFiles() {
     CHECK(legacy.getOrder(101) != nullptr && legacy.getOrder(101)->getCustomer().empty());
 }
 
-int main() {
+int run_regression_tests() {
     // work in a fresh temporary folder
     fs::path dir = fs::temp_directory_path() / "restauranthub_tests";
     fs::remove_all(dir);

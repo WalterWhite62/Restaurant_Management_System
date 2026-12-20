@@ -22,6 +22,13 @@ public:
         return true;
     }
 
+    // look at the customer at the front of the line without removing them
+    bool peekNext(Customer& next) {
+        if (waitlist.isEmpty()) return false;
+        next = waitlist.front();
+        return true;
+    }
+
     // seat the customer at the front of the line
     bool seatNext(Customer& seated) {
         if (waitlist.isEmpty()) return false;

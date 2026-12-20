@@ -1,6 +1,7 @@
 #pragma once
 #include <iostream>
 #include <vector>
+#include <string>
 #include "../DataStructures/Stack.h"
 #include "../DataStructures/HashMap.h"
 #include "../Models/Order.h"
@@ -11,9 +12,18 @@ private:
     Stack<Transaction> history;     // the newest payment is on top
     HashMap<int, bool> paidOrders;  // ids of orders that already have a payment (stops double payment)
     HashMap<int, double> pendingTips; // tips chosen for orders that are not paid yet
+    HashMap<int, std::string> payerOf;       // paid order id -> customer who ordered it ("" for waiter orders)
+    HashMap<std::string, int> paidByCustomer; // customer -> number of paid orders
     double revenue;                 // bills only; tips are kept apart
     double tipTotal;
     int paymentCount;
+
+    void remember(const Transaction& t) {
+        payerOf.insert(t.orderId, t.customer);
+        if (t.customer.empty()) return;
+        int* n = paidByCustomer.find(t.customer);
+        if (n) (*n)++; else paidByCustomer.insert(t.customer, 1);
+    }
 
 public:
     PaymentManager() : revenue(0.0), tipTotal(0.0), paymentCount(0) {}
@@ -42,7 +52,9 @@ public:
 
     // what the customer owes: subtotal, 10% tax, the chosen tip and the total (nothing paid yet)
     Transaction billFor(const Order& order) {
-        return Transaction(order.getId(), order.getTableNumber(), order.subtotal(), 0.0, tipFor(order.getId()));
+        Transaction bill(order.getId(), order.getTableNumber(), order.subtotal(), 0.0, tipFor(order.getId()));
+        bill.customer = order.getCustomer();
+        return bill;
     }
 
     // has this order already been paid?
@@ -53,9 +65,11 @@ public:
         if (order.getStatus() != OrderStatus::READY) return false;
         if (hasPaid(order.getId())) return false;
         Transaction t(order.getId(), order.getTableNumber(), order.subtotal(), amountPaid, tipFor(order.getId()));
+        t.customer = order.getCustomer();
         if (!t.isPaidInFull()) return false;
         history.push(t);
         paidOrders.insert(t.orderId, true);
+        remember(t);
         pendingTips.remove(t.orderId);
         revenue += t.total;
         tipTotal += t.tip;
@@ -93,9 +107,23 @@ public:
     void loadTransaction(const Transaction& t) {
         history.push(t);
         paidOrders.insert(t.orderId, true);
+        remember(t);
         revenue += t.total;
         tipTotal += t.tip;
         paymentCount++;
+    }
+
+    // ---------- who has really dined here (used to check complaints and reviews) ----------
+
+    // did this customer pay for this order?
+    bool paidOrderBelongsTo(const std::string& customer, int orderId) {
+        std::string* owner = payerOf.find(orderId);
+        return owner != nullptr && !customer.empty() && *owner == customer;
+    }
+
+    int paidOrderCount(const std::string& customer) {
+        int* n = paidByCustomer.find(customer);
+        return n ? *n : 0;
     }
 
     double totalRevenue() const { return revenue; }

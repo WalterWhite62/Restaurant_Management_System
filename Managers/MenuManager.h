@@ -6,13 +6,16 @@
 #include <climits>
 #include <cmath>
 #include "../DataStructures/HashMap.h"
-#include "../DataStructures/BST.h"
+#include "../DataStructures/AVLTree.h"
+#include <optional>
+#include "../Models/User.h"
+#include "Permissions.h"
 #include "../Models/MenuItem.h"
 
 class MenuManager {
 private:
     HashMap<int, MenuItem> items;                 // id -> item (fast lookup)
-    BST<std::pair<double, int>, int> byPrice;     // (price, id) -> id (sorted by price)
+    AVLTree<std::pair<double, int>, int> byPrice;     // (price, id) -> id (sorted by price)
     int nextId;
 
 public:
@@ -33,6 +36,24 @@ public:
     // returns nullptr if there is no such item; use the pointer right away, before adding more items
     MenuItem* getItem(int id) {
         return items.find(id);
+    }
+
+    // a copy of the item, or nothing; safe to keep while the menu changes
+    std::optional<MenuItem> findItem(int id) {
+        MenuItem* item = items.find(id);
+        if (item == nullptr) return std::nullopt;
+        return *item;
+    }
+
+    // ---- admin-only versions: the role check lives here ----
+    int addItem(const Actor& who, const std::string& name, const std::string& category, double price) {
+        return allowed(who, Permission::MANAGE_MENU) ? addItem(name, category, price) : -1;
+    }
+    bool updatePrice(const Actor& who, int id, double newPrice) {
+        return allowed(who, Permission::MANAGE_MENU) && updatePrice(id, newPrice);
+    }
+    bool removeItem(const Actor& who, int id) {
+        return allowed(who, Permission::MANAGE_MENU) && removeItem(id);
     }
 
     bool updatePrice(int id, double newPrice) {

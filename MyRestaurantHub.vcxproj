@@ -128,9 +128,13 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
+    <ClCompile Include="Tests\datastructure_tests.cpp" />
+    <ClCompile Include="Tests\regression_tests.cpp" />
+    <ClCompile Include="Tests\sqlite_repository_tests.cpp" />
     <ClCompile Include="ThirdParty\sqlite\sqlite3.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="DataStructures\AVLTree.h" />
     <ClInclude Include="DataStructures\BST.h" />
     <ClInclude Include="DataStructures\CircularLinkedList.h" />
     <ClInclude Include="DataStructures\DoublyLinkedList.h" />
@@ -138,11 +142,14 @@
     <ClInclude Include="DataStructures\Queue.h" />
     <ClInclude Include="DataStructures\Stack.h" />
     <ClInclude Include="Managers\AuthManager.h" />
+    <ClInclude Include="Managers\CheckoutService.h" />
     <ClInclude Include="Managers\FeedbackManager.h" />
     <ClInclude Include="Managers\MenuManager.h" />
     <ClInclude Include="Managers\OrderManager.h" />
     <ClInclude Include="Managers\PaymentManager.h" />
+    <ClInclude Include="Managers\Permissions.h" />
     <ClInclude Include="Managers\ReservationManager.h" />
+    <ClInclude Include="Managers\TableService.h" />
     <ClInclude Include="Managers\WaitlistManager.h" />
     <ClInclude Include="Models\Customer.h" />
     <ClInclude Include="Models\Feedback.h" />
@@ -151,9 +158,16 @@
     <ClInclude Include="Models\Reservation.h" />
     <ClInclude Include="Models\Transaction.h" />
     <ClInclude Include="Models\User.h" />
+    <ClInclude Include="Tests\TestFramework.h" />
     <ClInclude Include="ThirdParty\sqlite\sqlite3.h" />
+    <ClInclude Include="Utils\AppContext.h" />
+    <ClInclude Include="Utils\BackupManager.h" />
     <ClInclude Include="Utils\Database.h" />
     <ClInclude Include="Utils\FileHandler.h" />
+    <ClInclude Include="Utils\Logging.h" />
+    <ClInclude Include="Utils\PasswordHasher.h" />
+    <ClInclude Include="Utils\Repository.h" />
+    <ClInclude Include="Utils\SqliteRepository.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

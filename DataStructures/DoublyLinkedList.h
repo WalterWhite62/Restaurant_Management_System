@@ -133,6 +133,29 @@ public:
         }
     }
 
+    // first item for which the test is true, or nullptr; stops at the first match (single pass).
+    // The pointer stays valid until that item is removed, so use it right away.
+    T* findIf(const std::function<bool(const T&)>& test) {
+        for (Node* node = head; node != nullptr; node = node->next) {
+            if (test(node->data)) return &node->data;
+        }
+        return nullptr;
+    }
+
+    // unlink and return the first item for which the test is true, in one pass; false if none matched
+    bool removeFirstIf(const std::function<bool(const T&)>& test, T& removed) {
+        for (Node* node = head; node != nullptr; node = node->next) {
+            if (!test(node->data)) continue;
+            if (node->prev) node->prev->next = node->next; else head = node->next;
+            if (node->next) node->next->prev = node->prev; else tail = node->prev;
+            removed = node->data;
+            delete node;
+            count--;
+            return true;
+        }
+        return false;
+    }
+
     T& at(int index) {
         return getNode(index)->data;
     }

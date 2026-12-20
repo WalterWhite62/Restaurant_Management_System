@@ -24,6 +24,9 @@
     <Filter Include="ThirdParty">
       <UniqueIdentifier>{b9f14a35-cb08-498d-9b17-be73d4bd38a9}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Tests">
+      <UniqueIdentifier>{ab49a34c-e631-4b13-acaf-2976670edba8}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp">
@@ -31,6 +34,15 @@
     </ClCompile>
     <ClCompile Include="ThirdParty\sqlite\sqlite3.c">
       <Filter>ThirdParty</Filter>
+    </ClCompile>
+    <ClCompile Include="Tests\datastructure_tests.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="Tests\regression_tests.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="Tests\sqlite_repository_tests.cpp">
+      <Filter>Tests</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -101,6 +113,39 @@
       <Filter>ThirdParty</Filter>
     </ClInclude>
     <ClInclude Include="Utils\Database.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="DataStructures\AVLTree.h">
+      <Filter>DataStructures</Filter>
+    </ClInclude>
+    <ClInclude Include="Managers\CheckoutService.h">
+      <Filter>Managers</Filter>
+    </ClInclude>
+    <ClInclude Include="Managers\TableService.h">
+      <Filter>Managers</Filter>
+    </ClInclude>
+    <ClInclude Include="Managers\Permissions.h">
+      <Filter>Managers</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\Logging.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\PasswordHasher.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\Repository.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\SqliteRepository.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\BackupManager.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="Tests\TestFramework.h">
+      <Filter>Tests</Filter>
+    </ClInclude>
+    <ClInclude Include="Utils\AppContext.h">
       <Filter>Utils</Filter>
     </ClInclude>
   </ItemGroup>

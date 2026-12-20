@@ -1,62 +1,90 @@
 #pragma once
 #include <iostream>
-
 #include <string>
 #include <vector>
+#include <memory>
+#include <optional>
 #include <functional>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include "../DataStructures/DoublyLinkedList.h"
+#include "../DataStructures/HashMap.h"
 #include "../DataStructures/Queue.h"
 #include "../DataStructures/Stack.h"
 #include "../Models/Order.h"
 #include "../Models/MenuItem.h"
+#include "../Models/User.h"
+#include "Permissions.h"
 
-// results for the customer actions below
-enum class CancelResult { OK, NOT_FOUND, NOT_YOURS, ALREADY_STARTED };
-enum class EditResult { OK, NOT_FOUND, NOT_YOURS, ALREADY_STARTED, BAD_QUANTITY, NOT_IN_ORDER, WOULD_EMPTY };
+// results for order cancellation
+enum class CancelResult { OK, NOT_FOUND, NOT_YOURS, ALREADY_STARTED, NOT_ALLOWED };
 
-// a rough answer to "how long until my order is served?"
+// estimate of how long until an order is ready/served
 struct WaitEstimate {
     bool found = false;
     OrderStatus status = OrderStatus::PENDING;
-    int ordersAhead = 0;     // orders the kitchen still has to finish before this one
+    int ordersAhead = 0;     // unready orders ahead of this one
     int minutes = 0;         // 0 when the order is already ready
 };
 
+// how many orders the kitchen can cook at the same time, unless told otherwise
+constexpr int DEFAULT_KITCHEN_STATIONS = 2;
+
 class OrderManager {
+public:
+    typedef std::function<long long()> Clock;     // seconds since 1970; replaceable so tests can control time
+
 private:
     enum class ActionType { ADD, REMOVE };
 
-    // one undoable step while building an order
+    // one undoable step while building a draft order
     struct Action {
         ActionType type;
         MenuItem item;
         int quantity;
     };
 
-    DoublyLinkedList<Order> activeOrders;   // submitted orders that are not paid yet
-    Queue<int> kitchenQueue;                // order ids waiting for the kitchen
-    Stack<Action> undoStack;
-    Stack<Action> redoStack;
-    Order draft;                            // the order the waiter is building right now
-    bool hasDraft;
+    // isolated draft & undo/redo state per waiter key (e.g. waiter username or "default")
+    struct DraftSession {
+        Order draft;
+        bool hasDraft = false;
+        Stack<Action> undoStack;     // Stacks cannot be copied, so sessions live on the heap
+        Stack<Action> redoStack;
+    };
+
+    DoublyLinkedList<Order> activeOrders;                              // submitted orders not yet paid
+    Queue<int> kitchenQueue;                                           // order ids waiting for the kitchen
+    HashMap<std::string, std::shared_ptr<DraftSession>> draftSessions; // per-waiter workspaces, O(1) lookup
     int nextOrderId;
+    int kitchenStations;
+    Clock clock;
+
+    static long long systemSeconds() {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
 
     static void clearStack(Stack<Action>& s) {
         while (!s.isEmpty()) s.pop();
     }
 
-    // position of an order in the active list, or -1
-    int indexOf(int orderId) {
-        int position = 0, found = -1;
-        activeOrders.forEach([&](Order& order) {      // one pass over the list
-            if (found == -1 && order.getId() == orderId) found = position;
-            position++;
-            });
-        return found;
+    static bool isValidItem(const MenuItem& item) { return Order::isValidDish(item); }
+
+    DraftSession* findSession(const std::string& key) {
+        std::shared_ptr<DraftSession>* slot = draftSessions.find(key);
+        return slot ? slot->get() : nullptr;
     }
 
-    // find a customer's own order that the kitchen has not started yet; says what is wrong otherwise
+    DraftSession& getOrCreateSession(const std::string& key) {
+        DraftSession* existing = findSession(key);
+        if (existing != nullptr) return *existing;
+        std::shared_ptr<DraftSession> created = std::make_shared<DraftSession>();
+        draftSessions.insert(key, created);
+        return *created;
+    }
+
+    // find a customer's own order that the kitchen has not started yet
     Order* editableOrder(int orderId, const std::string& customer, EditResult& problem) {
         Order* order = getOrder(orderId);
         if (order == nullptr) { problem = EditResult::NOT_FOUND; return nullptr; }
@@ -66,101 +94,166 @@ private:
         return order;
     }
 
-public:
-    OrderManager() : hasDraft(false), nextOrderId(101) {}
+    // minutes of cooking this order still needs, given when it started
+    int remainingMinutes(const Order& order) const {
+        if (order.getStartedAt() <= 0) return order.prepMinutes();
+        long long elapsedSeconds = clock() - order.getStartedAt();
+        if (elapsedSeconds < 0) elapsedSeconds = 0;
+        int elapsedMinutes = static_cast<int>(elapsedSeconds / 60);
+        int left = order.prepMinutes() - elapsedMinutes;
+        return left < 1 ? 1 : left;        // an unfinished order always needs at least a minute more
+    }
 
-    // copying would share raw pointers inside the data structures, so it is blocked
+public:
+    OrderManager() : nextOrderId(101), kitchenStations(DEFAULT_KITCHEN_STATIONS), clock(systemSeconds) {}
+
+    // copying is disabled to avoid duplicating raw pointers in custom data structures
     OrderManager(const OrderManager&) = delete;
     OrderManager& operator=(const OrderManager&) = delete;
 
-    // ---------- building an order (undo / redo) ----------
+    void setClock(const Clock& newClock) { if (newClock) clock = newClock; }
+    void setKitchenStations(int stations) { if (stations >= 1) kitchenStations = stations; }
+    int getKitchenStations() const { return kitchenStations; }
 
-    // returns the new order id, or -1 if the table number is not valid (the current draft is kept)
-    int startOrder(int tableNumber) {
-        if (tableNumber < 1) return -1;
-        draft = Order(nextOrderId++, tableNumber);
-        hasDraft = true;
-        clearStack(undoStack);
-        clearStack(redoStack);
-        return draft.getId();
+    // ---------- building an order (undo / redo, per waiter) ----------
+
+    // returns the new order id, or -1 if the table number or waiter key is invalid
+    int startOrder(int tableNumber, const std::string& waiterKey = "default") {
+        if (tableNumber < 1 || waiterKey.empty()) return -1;
+        DraftSession& session = getOrCreateSession(waiterKey);
+        session.draft = Order(nextOrderId++, tableNumber);
+        session.hasDraft = true;
+        clearStack(session.undoStack);
+        clearStack(session.redoStack);
+        return session.draft.getId();
     }
 
-    // qty must be 1..MAX_ITEM_QUANTITY, and the total of that dish in the order may not pass the maximum
-    bool addToDraft(const MenuItem& item, int qty = 1) {
-        if (!hasDraft || qty < 1 || qty > MAX_ITEM_QUANTITY) return false;
-        int alreadyInOrder = 0;
-        for (const OrderItem& line : draft.getItems()) {
-            if (line.menuItemId == item.id) alreadyInOrder = line.quantity;
-        }
-        if (alreadyInOrder + qty > MAX_ITEM_QUANTITY) return false;
-        draft.addItem(item, qty);
-        undoStack.push(Action{ ActionType::ADD, item, qty });
-        clearStack(redoStack);               // a new action ends the redo history
+    // discard an in-progress draft without submitting it to the kitchen
+    bool discardDraft(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft) return false;
+        session->hasDraft = false;
+        session->draft = Order();
+        clearStack(session->undoStack);
+        clearStack(session->redoStack);
         return true;
     }
 
-    bool removeFromDraft(int menuItemId, int qty = 1) {
-        if (!hasDraft || qty < 1) return false;
-        for (const OrderItem& line : draft.getItems()) {
+    // qty must be 1..MAX_ITEM_QUANTITY, and total quantity of that dish may not exceed MAX_ITEM_QUANTITY
+    bool addToDraft(const MenuItem& item, int qty = 1, const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft) return false;
+        if (session->draft.tryAdd(item, qty) != EditResult::OK) return false;
+        session->undoStack.push(Action{ ActionType::ADD, item, qty });
+        clearStack(session->redoStack);
+        return true;
+    }
+
+    bool removeFromDraft(int menuItemId, int qty = 1, const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft || menuItemId <= 0 || qty < 1) return false;
+
+        for (const OrderItem& line : session->draft.getItems()) {
             if (line.menuItemId == menuItemId) {
-                // copy what we need before the line is changed or erased
                 int removed = (qty < line.quantity) ? qty : line.quantity;
                 MenuItem item(line.menuItemId, line.name, "", line.price);
-                draft.removeItem(menuItemId, removed);
-                undoStack.push(Action{ ActionType::REMOVE, item, removed });
-                clearStack(redoStack);
+                session->draft.tryRemove(menuItemId, removed, true);
+                session->undoStack.push(Action{ ActionType::REMOVE, item, removed });
+                clearStack(session->redoStack);
                 return true;
             }
         }
         return false;
     }
 
-    bool undo() {
-        if (!hasDraft || undoStack.isEmpty()) return false;
-        Action a = undoStack.pop();
-        if (a.type == ActionType::ADD) draft.removeItem(a.item.id, a.quantity);
-        else                           draft.addItem(a.item, a.quantity);
-        redoStack.push(a);
+    bool undo(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft || session->undoStack.isEmpty()) return false;
+        Action a = session->undoStack.pop();
+        if (a.type == ActionType::ADD) session->draft.removeItem(a.item.id, a.quantity);
+        else                           session->draft.addItem(a.item, a.quantity);
+        session->redoStack.push(a);
         return true;
     }
 
-    bool redo() {
-        if (!hasDraft || redoStack.isEmpty()) return false;
-        Action a = redoStack.pop();
-        if (a.type == ActionType::ADD) draft.addItem(a.item, a.quantity);
-        else                           draft.removeItem(a.item.id, a.quantity);
-        undoStack.push(a);
+    bool redo(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft || session->redoStack.isEmpty()) return false;
+        Action a = session->redoStack.pop();
+        if (a.type == ActionType::ADD) session->draft.addItem(a.item, a.quantity);
+        else                           session->draft.removeItem(a.item.id, a.quantity);
+        session->undoStack.push(a);
         return true;
     }
 
-    const Order& currentDraft() const { return draft; }
-    bool hasDraftOrder() const { return hasDraft; }
+    bool canUndo(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        return session != nullptr && session->hasDraft && !session->undoStack.isEmpty();
+    }
 
-    // send the draft to the kitchen; returns the order id, or -1 if there is nothing to send
-    int submitOrder() {
-        if (!hasDraft || draft.isEmpty()) return -1;
-        draft.setStatus(OrderStatus::PENDING);
-        activeOrders.pushBack(draft);
-        kitchenQueue.enqueue(draft.getId());
-        int id = draft.getId();
-        hasDraft = false;
-        clearStack(undoStack);
-        clearStack(redoStack);
+    bool canRedo(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        return session != nullptr && session->hasDraft && !session->redoStack.isEmpty();
+    }
+
+    // a copy of the draft (a reference could dangle when sessions change)
+    Order currentDraft(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft) return Order();
+        return session->draft;
+    }
+
+    bool hasDraftOrder(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        return session != nullptr && session->hasDraft;
+    }
+
+    // send the draft to the kitchen; returns the order id, or -1 if empty or no draft exists
+    int submitOrder(const std::string& waiterKey = "default") {
+        DraftSession* session = findSession(waiterKey);
+        if (session == nullptr || !session->hasDraft || session->draft.isEmpty()) return -1;
+
+        session->draft.setStatus(OrderStatus::PENDING);
+        activeOrders.pushBack(session->draft);
+        kitchenQueue.enqueue(session->draft.getId());
+
+        int id = session->draft.getId();
+        session->hasDraft = false;
+        session->draft = Order();
+        clearStack(session->undoStack);
+        clearStack(session->redoStack);
         return id;
+    }
+
+    // ---- the same draft operations, with the role check done here (key = the actor's username) ----
+    int startOrder(const Actor& who, int tableNumber) {
+        return allowed(who, Permission::TAKE_ORDERS) ? startOrder(tableNumber, who.username) : -1;
+    }
+    bool addToDraft(const Actor& who, const MenuItem& item, int qty) {
+        return allowed(who, Permission::TAKE_ORDERS) && addToDraft(item, qty, who.username);
+    }
+    bool removeFromDraft(const Actor& who, int menuItemId, int qty) {
+        return allowed(who, Permission::TAKE_ORDERS) && removeFromDraft(menuItemId, qty, who.username);
+    }
+    bool undo(const Actor& who) { return allowed(who, Permission::TAKE_ORDERS) && undo(who.username); }
+    bool redo(const Actor& who) { return allowed(who, Permission::TAKE_ORDERS) && redo(who.username); }
+    bool discardDraft(const Actor& who) { return allowed(who, Permission::TAKE_ORDERS) && discardDraft(who.username); }
+    int submitOrder(const Actor& who) {
+        return allowed(who, Permission::TAKE_ORDERS) ? submitOrder(who.username) : -1;
     }
 
     // ---------- customer orders ----------
 
-    // send a finished order built by a customer straight to the kitchen queue;
-    // returns the new order id, or -1 if the table, the customer or a dish is not valid
+    // submit a customer cart directly to the kitchen queue; returns new order id or -1 on invalid input
     int placeOrder(int table, const std::string& customer, const Order& cart) {
         if (table < 1 || customer.empty() || cart.isEmpty()) return -1;
         for (const OrderItem& line : cart.getItems()) {
-            if (line.quantity < 1 || line.quantity > MAX_ITEM_QUANTITY) return -1;
-            if (!std::isfinite(line.price) || line.price < 0) return -1;
+            if (line.menuItemId <= 0 || line.quantity < 1 || line.quantity > MAX_ITEM_QUANTITY) return -1;
+            if (!std::isfinite(line.price) || line.price < 0.0) return -1;
         }
         Order order(nextOrderId++, table);
         order.setCustomer(customer);
+        order.setStatus(OrderStatus::PENDING);
         for (const OrderItem& line : cart.getItems()) {
             order.addItem(MenuItem(line.menuItemId, line.name, "", line.price), line.quantity);
         }
@@ -169,82 +262,151 @@ public:
         return order.getId();
     }
 
-    // the active orders that belong to one customer, oldest first
+    // customers only; the order is always placed in the actor's own name
+    int placeOrder(const Actor& who, int table, const Order& cart) {
+        if (!allowed(who, Permission::ORDER_AS_CUSTOMER)) return -1;
+        return placeOrder(table, who.username, cart);
+    }
+
+    // active orders belonging to one customer, in submission order
     std::vector<Order> ordersOf(const std::string& customer) {
         std::vector<Order> result;
+        if (customer.empty()) return result;
         activeOrders.forEach([&](Order& order) {
             if (order.getCustomer() == customer) result.push_back(order);
             });
         return result;
     }
 
-    // a customer may cancel their own order until the chef starts it
+    // active orders sitting at one table (any status)
+    std::vector<Order> ordersAtTable(int table) {
+        std::vector<Order> result;
+        activeOrders.forEach([&](Order& order) {
+            if (order.getTableNumber() == table) result.push_back(order);
+            });
+        return result;
+    }
+
+    bool hasActiveOrderAtTable(int table) {
+        return activeOrders.findIf([&](const Order& o) { return o.getTableNumber() == table; }) != nullptr;
+    }
+
+    // a customer may cancel their own order only while it is still PENDING
     CancelResult cancelOrder(int orderId, const std::string& customer) {
         Order* order = getOrder(orderId);
         if (order == nullptr) return CancelResult::NOT_FOUND;
         if (customer.empty() || order->getCustomer() != customer) return CancelResult::NOT_YOURS;
         if (order->getStatus() != OrderStatus::PENDING) return CancelResult::ALREADY_STARTED;
         Order removed;
-        removeOrder(orderId, removed);       // its id stays in the kitchen queue and is skipped later
+        removeOrder(orderId, removed); // cancelled id stays in kitchenQueue and is skipped when dequeued
         return CancelResult::OK;
     }
 
-    // add a dish to a placed order that the kitchen has not started
+    CancelResult cancelOrder(const Actor& who, int orderId) {
+        if (!allowed(who, Permission::ORDER_AS_CUSTOMER)) return CancelResult::NOT_ALLOWED;
+        return cancelOrder(orderId, who.username);
+    }
+
+    // cancel an unstarted (PENDING) order as staff/waiter/admin (e.g., waiter-created order)
+    bool cancelUnstartedOrder(int orderId) {
+        Order* order = getOrder(orderId);
+        if (order == nullptr || order->getStatus() != OrderStatus::PENDING) return false;
+        Order removed;
+        return removeOrder(orderId, removed);
+    }
+
+    CancelResult cancelUnstartedOrder(const Actor& who, int orderId) {
+        if (!allowed(who, Permission::CANCEL_ANY_UNSTARTED)) return CancelResult::NOT_ALLOWED;
+        Order* order = getOrder(orderId);
+        if (order == nullptr) return CancelResult::NOT_FOUND;
+        if (order->getStatus() != OrderStatus::PENDING) return CancelResult::ALREADY_STARTED;
+        Order removed;
+        removeOrder(orderId, removed);
+        return CancelResult::OK;
+    }
+
+    // add a dish to a customer's PENDING order (same validation as the unsent cart: Order::tryAdd)
     EditResult addDishToOrder(int orderId, const std::string& customer, const MenuItem& item, int qty) {
         EditResult problem;
         Order* order = editableOrder(orderId, customer, problem);
         if (order == nullptr) return problem;
-        return order->addItemLimited(item, qty) ? EditResult::OK : EditResult::BAD_QUANTITY;
+        return order->tryAdd(item, qty);
     }
 
-    // remove some or all of a dish from a placed order that the kitchen has not started;
-    // taking out the very last dish is refused (cancel the order instead)
+    // remove part or all of a dish from a PENDING order without leaving it empty (Order::tryRemove)
     EditResult removeDishFromOrder(int orderId, const std::string& customer, int menuItemId, int qty) {
         EditResult problem;
         Order* order = editableOrder(orderId, customer, problem);
         if (order == nullptr) return problem;
-        if (qty < 1) return EditResult::BAD_QUANTITY;
-        int inOrder = order->quantityOf(menuItemId);
-        if (inOrder == 0) return EditResult::NOT_IN_ORDER;
-        if (qty >= inOrder && order->getItems().size() == 1) return EditResult::WOULD_EMPTY;
-        order->removeItem(menuItemId, qty);
-        return EditResult::OK;
+        return order->tryRemove(menuItemId, qty, false);
     }
 
-    // rough waiting time, assuming the kitchen cooks one order at a time in the order they arrived
+    EditResult addDishToOrder(const Actor& who, int orderId, const MenuItem& item, int qty) {
+        if (!allowed(who, Permission::ORDER_AS_CUSTOMER)) return EditResult::NOT_ALLOWED;
+        return addDishToOrder(orderId, who.username, item, qty);
+    }
+
+    EditResult removeDishFromOrder(const Actor& who, int orderId, int menuItemId, int qty) {
+        if (!allowed(who, Permission::ORDER_AS_CUSTOMER)) return EditResult::NOT_ALLOWED;
+        return removeDishFromOrder(orderId, who.username, menuItemId, qty);
+    }
+
+    // Estimate for an order. The kitchen cooks up to `kitchenStations` orders at once (or as many as are
+    // already on the stove). Orders being cooked count only the time they have left; waiting orders are
+    // handed, in arrival order, to whichever station frees up first.
     WaitEstimate estimateFor(int orderId) {
         WaitEstimate estimate;
-        int minutes = 0, ahead = 0;
-        bool finished = false;
-        activeOrders.forEach([&](Order& order) {
-            if (finished) return;
-            if (order.getId() == orderId) {
-                estimate.found = true;
-                estimate.status = order.getStatus();
-                if (order.getStatus() != OrderStatus::READY) minutes += order.prepMinutes();
-                finished = true;
-            }
-            else if (order.getStatus() == OrderStatus::PENDING || order.getStatus() == OrderStatus::PREPARING) {
-                minutes += order.prepMinutes();
-                ahead++;
-            }
+        Order* target = getOrder(orderId);
+        if (target == nullptr) return estimate;
+        estimate.found = true;
+        estimate.status = target->getStatus();
+        if (target->getStatus() == OrderStatus::READY || target->getStatus() == OrderStatus::PAID) return estimate;
+
+        std::vector<int> stations;               // minutes until each busy station is free
+        activeOrders.forEach([&](Order& o) {
+            if (o.getStatus() == OrderStatus::PREPARING) stations.push_back(remainingMinutes(o));
             });
-        if (estimate.found) {
-            estimate.ordersAhead = (estimate.status == OrderStatus::READY) ? 0 : ahead;
-            estimate.minutes = minutes;
+        if (target->getStatus() == OrderStatus::PREPARING) {
+            estimate.minutes = remainingMinutes(*target);
+            return estimate;
         }
+        while (static_cast<int>(stations.size()) < kitchenStations) stations.push_back(0);
+
+        int ahead = 0, finish = 0;
+        bool done = false;
+        activeOrders.forEach([&](Order& o) {
+            if (done) return;
+            if (o.getStatus() == OrderStatus::PREPARING) { ahead++; return; }
+            if (o.getStatus() != OrderStatus::PENDING) return;
+            std::vector<int>::iterator soonest = std::min_element(stations.begin(), stations.end());
+            *soonest += o.prepMinutes();
+            if (o.getId() == orderId) { finish = *soonest; done = true; }
+            else ahead++;
+            });
+        estimate.ordersAhead = ahead;
+        estimate.minutes = finish;
         return estimate;
     }
 
     // ---------- kitchen (queue) ----------
 
-    // take the next waiting order, mark it as preparing, return its id (-1 if none)
+    // peek next valid pending order id without mutating the queue (-1 if none)
+    int peekNextKitchenOrderId() {
+        if (kitchenQueue.isEmpty()) return -1;
+        int frontId = kitchenQueue.peek();
+        Order* order = getOrder(frontId);
+        if (order != nullptr && order->getStatus() == OrderStatus::PENDING) return frontId;
+        return -1;
+    }
+
+    // dequeue next valid order, set status to PREPARING, and return its id (-1 if none)
     int startNextInKitchen() {
         while (!kitchenQueue.isEmpty()) {
             int id = kitchenQueue.dequeue();
-            int index = indexOf(id);
-            if (index != -1) {                    // skip orders that were cancelled
-                activeOrders.at(index).setStatus(OrderStatus::PREPARING);
+            Order* order = getOrder(id);
+            if (order != nullptr && order->getStatus() == OrderStatus::PENDING) {
+                order->setStatus(OrderStatus::PREPARING);
+                order->setStartedAt(clock());
                 return id;
             }
         }
@@ -258,7 +420,14 @@ public:
         return true;
     }
 
-    // how many orders are really waiting (cancelled orders still sitting in the queue are not counted)
+    int startNextInKitchen(const Actor& who) {
+        return allowed(who, Permission::COOK) ? startNextInKitchen() : -1;
+    }
+    bool markReady(const Actor& who, int orderId) {
+        return allowed(who, Permission::COOK) && markReady(orderId);
+    }
+
+    // count of active orders currently waiting in PENDING state (excludes cancelled/already-started orders)
     int kitchenQueueSize() {
         int waiting = 0;
         activeOrders.forEach([&](Order& order) {
@@ -267,20 +436,32 @@ public:
         return waiting;
     }
 
-    // ---------- active orders (doubly linked list) ----------
-
-    // returns nullptr if not found; use the pointer right away, since the list can change
-    Order* getOrder(int orderId) {
-        int index = indexOf(orderId);
-        return (index == -1) ? nullptr : &activeOrders.at(index);
+    std::vector<Order> ordersByStatus(OrderStatus target) {
+        std::vector<Order> result;
+        activeOrders.forEach([&](Order& order) {
+            if (order.getStatus() == target) result.push_back(order);
+            });
+        return result;
     }
 
-    // take an order out of the active list (a cancellation, or after payment)
+    // ---------- active orders (doubly linked list) ----------
+
+    // returns nullptr if not found. The pointer is only good until the next change to the order list:
+    // inside this class it is fine; callers outside should prefer findOrder (a copy) and then use the id.
+    Order* getOrder(int orderId) {
+        return activeOrders.findIf([&](const Order& o) { return o.getId() == orderId; });
+    }
+
+    // a copy of the order, or nothing: safe to keep while other changes happen
+    std::optional<Order> findOrder(int orderId) {
+        Order* order = getOrder(orderId);
+        if (order == nullptr) return std::nullopt;
+        return *order;
+    }
+
+    // remove an order from activeOrders (on cancellation or payment settlement), in a single pass
     bool removeOrder(int orderId, Order& removedOrder) {
-        int index = indexOf(orderId);
-        if (index == -1) return false;
-        removedOrder = activeOrders.removeAt(index);
-        return true;
+        return activeOrders.removeFirstIf([&](const Order& o) { return o.getId() == orderId; }, removedOrder);
     }
 
     int activeCount() const { return activeOrders.size(); }
@@ -288,9 +469,9 @@ public:
     void printActive() {
         activeOrders.forEach([](Order& order) { std::cout << order << std::endl; });
     }
-    // ---------- for saving and loading ----------
 
-    // every active order, in the order they were submitted
+    // ---------- persistence helpers ----------
+
     std::vector<Order> allActiveOrders() {
         std::vector<Order> result;
         activeOrders.forEach([&](Order& order) { result.push_back(order); });
@@ -299,11 +480,12 @@ public:
 
     int nextOrderIdValue() const { return nextOrderId; }
 
-    // put a saved order back; pending orders rejoin the kitchen queue in saved order
+    // restore a saved order; PENDING orders are re-enqueued in saved order
     bool loadActiveOrder(const Order& order) {
-        if (order.isEmpty() || order.getTableNumber() < 1) return false;
-        if (order.getStatus() == OrderStatus::PAID) return false;     // paid orders never stay in the active list
-        if (indexOf(order.getId()) != -1) return false;
+        if (order.getId() < 1 || order.isEmpty() || order.getTableNumber() < 1) return false;
+        if (order.getStatus() == OrderStatus::PAID) return false;
+        if (getOrder(order.getId()) != nullptr) return false;
+
         activeOrders.pushBack(order);
         if (order.getStatus() == OrderStatus::PENDING) {
             kitchenQueue.enqueue(order.getId());
@@ -312,7 +494,7 @@ public:
         return true;
     }
 
-    // remove every active order whose id makes isPaid return true; returns how many were removed
+    // remove active orders matched by isPaid (crash-recovery deduplication)
     int dropOrdersWhere(const std::function<bool(int)>& isPaid) {
         int removed = 0;
         for (const Order& order : allActiveOrders()) {
@@ -324,7 +506,6 @@ public:
         return removed;
     }
 
-    // make sure new ids continue after the saved ones
     void reserveOrderIds(int next) {
         if (next > nextOrderId) nextOrderId = next;
     }

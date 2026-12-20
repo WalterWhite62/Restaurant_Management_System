@@ -1,6 +1,7 @@
 #pragma once
 #include <iostream>
 #include <cmath>
+#include <string>
 
 constexpr double DEFAULT_TAX_RATE = 0.10;
 
@@ -18,13 +19,14 @@ struct Transaction {
     double amountPaid;
     double change;
     double tip;          // goes to the staff, so it is not counted as revenue
+    std::string customer; // who ordered (empty for waiter-taken orders); lets us check a complaint or review against real visits
 
     Transaction() : orderId(0), tableNumber(0), subtotal(0), tax(0), total(0), amountPaid(0), change(0), tip(0) {}
 
     Transaction(int order, int table, double orderSubtotal, double paid, double tipAmount = 0.0,
         double taxRate = DEFAULT_TAX_RATE)
         : orderId(order), tableNumber(table), subtotal(roundToCents(orderSubtotal)),
-        tax(roundToCents(orderSubtotal * taxRate)), total(0), amountPaid(paid), change(0),
+        tax(roundToCents(orderSubtotal* taxRate)), total(0), amountPaid(paid), change(0),
         tip(roundToCents(tipAmount)) {
         total = roundToCents(subtotal + tax);
         change = roundToCents(paid - total - tip);

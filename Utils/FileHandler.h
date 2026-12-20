@@ -4,9 +4,11 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <system_error>
+#include <functional>
 #include "../Managers/MenuManager.h"
 #include "../Managers/AuthManager.h"
 #include "../Managers/OrderManager.h"
@@ -28,6 +30,31 @@ namespace FileHandler {
         std::error_code ec;
         std::filesystem::rename(tempName, finalName, ec);
         return !ec;
+    }
+
+    // Write a file next to the real one under the name <file>.tmp, without touching the real file.
+    inline bool stageFile(const std::string& finalName, const std::function<void(std::ostream&)>& body) {
+        ensureDataDir();
+        const std::string tempName = finalName + ".tmp";
+        {
+            std::ofstream out(tempName.c_str());
+            if (!out) return false;
+            body(out);
+            if (!out) {
+                out.close();
+                std::error_code ec;
+                std::filesystem::remove(tempName, ec);
+                return false;
+            }
+        }   // closed here, so everything is on disk
+        return true;
+    }
+
+    inline bool commitStaged(const std::string& finalName) { return replaceFile(finalName + ".tmp", finalName); }
+
+    inline void discardStaged(const std::string& finalName) {
+        std::error_code ec;
+        std::filesystem::remove(finalName + ".tmp", ec);
     }
 
     // the '|' character separates fields, so it must not appear inside one
@@ -79,14 +106,9 @@ namespace FileHandler {
     //   RESTAURANTHUB_MENU 1
     //   <next id>
     //   id|name|category|price      (one line per item)
-    inline bool saveMenu(MenuManager& menu) {
-        ensureDataDir();
+    inline bool saveMenu(MenuManager& menu, bool commit = true) {
         const std::string finalName = "data/menu.dat";
-        const std::string tempName = "data/menu.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_MENU 1\n";
             out << menu.nextIdValue() << "\n";
             out << std::fixed << std::setprecision(2);
@@ -94,10 +116,8 @@ namespace FileHandler {
                 out << item.id << '|' << clean(item.name) << '|'
                     << clean(item.category) << '|' << item.price << '\n';
             }
-            if (!out) return false;
-        }   // the file is closed here, so everything is written
-
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     // returns false if there is no valid menu file (for example on the first run)
@@ -146,37 +166,34 @@ namespace FileHandler {
 
     // ---------- staff accounts ----------
 
-    // saved format:
-    //   RESTAURANTHUB_USERS 1
-    //   username|password|Role      (one line per account)
-    inline bool saveUsers(AuthManager& auth) {
-        ensureDataDir();
+    // saved format (version 2 stores only salted PBKDF2 hashes):
+    //   RESTAURANTHUB_USERS 2
+    //   username|pbkdf2$iterations$salt$hash|Role      (one line per account)
+    // Version 1 files (plain-text passwords) are still read; the passwords are hashed as they load
+    // and the next save writes version 2.
+    inline bool saveUsers(AuthManager& auth, bool commit = true) {
         const std::string finalName = "data/users.dat";
-        const std::string tempName = "data/users.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
-            out << "RESTAURANTHUB_USERS 1\n";
+        if (!stageFile(finalName, [&](std::ostream& out) {
+            out << "RESTAURANTHUB_USERS 2\n";
             for (const User& user : auth.allUsers()) {
-                out << user.getUsername() << '|' << user.getPassword() << '|'
+                out << user.getUsername() << '|' << user.getPasswordHash() << '|'
                     << roleToString(user.getRole()) << '\n';
             }
-            if (!out) return false;
-        }
-
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     // returns false if there is no valid accounts file (for example on the first run)
-    inline bool loadUsers(AuthManager& auth, int& skippedLines) {
+    inline bool loadUsers(AuthManager& auth, int& skippedLines, bool* wasPlainText = nullptr) {
         skippedLines = 0;
         std::ifstream in("data/users.dat");
         if (!in) return false;
 
         std::string header;
         std::getline(in, header);
-        if (header != "RESTAURANTHUB_USERS 1") return false;
+        const bool legacyPlainText = (header == "RESTAURANTHUB_USERS 1");
+        if (wasPlainText) *wasPlainText = legacyPlainText;
+        if (!legacyPlainText && header != "RESTAURANTHUB_USERS 2") return false;
 
         std::string line;
         while (std::getline(in, line)) {
@@ -188,7 +205,8 @@ namespace FileHandler {
                 !std::getline(fields, password, '|') ||
                 !std::getline(fields, roleText) ||
                 !roleFromString(roleText, role) ||
-                !auth.addUser(username, password, role)) {
+                !(legacyPlainText ? auth.addUser(username, password, role)
+                    : auth.addUserWithHash(username, password, role))) {
                 skippedLines++;   // a damaged or duplicate line should not stop the rest
             }
         }
@@ -200,32 +218,27 @@ namespace FileHandler {
     // saved format:
     //   RESTAURANTHUB_ORDERS 1
     //   <next order id>
-    //   ORDER|id|table|Status|customer      (customer is empty for orders taken by a waiter;
-    //                                         older files without that field still load)
+    //   ORDER|id|table|Status|customer|startedAt   (customer is empty for orders taken by a waiter;
+    //                                         startedAt = when cooking began, 0 if not yet; older files
+    //                                         without the last one or two fields still load)
     //   ITEM|menuItemId|name|price|quantity      (one line per item of the order above)
-    inline bool saveOrders(OrderManager& orders) {
-        ensureDataDir();
+    inline bool saveOrders(OrderManager& orders, bool commit = true) {
         const std::string finalName = "data/orders.dat";
-        const std::string tempName = "data/orders.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_ORDERS 1\n";
             out << orders.nextOrderIdValue() << "\n";
             out << std::fixed << std::setprecision(2);
             for (const Order& order : orders.allActiveOrders()) {
                 out << "ORDER|" << order.getId() << '|' << order.getTableNumber() << '|'
-                    << statusToString(order.getStatus()) << '|' << clean(order.getCustomer()) << '\n';
+                    << statusToString(order.getStatus()) << '|' << clean(order.getCustomer()) << '|'
+                    << order.getStartedAt() << '\n';
                 for (const OrderItem& line : order.getItems()) {
                     out << "ITEM|" << line.menuItemId << '|' << clean(line.name) << '|'
                         << line.price << '|' << line.quantity << '\n';
                 }
             }
-            if (!out) return false;
-        }
-
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadOrders(OrderManager& orders, int& skippedLines) {
@@ -256,7 +269,7 @@ namespace FileHandler {
             if (line.empty()) continue;
             std::vector<std::string> f = splitFields(line);
             try {
-                if (f[0] == "ORDER" && (f.size() == 4 || f.size() == 5)) {
+                if (f[0] == "ORDER" && (f.size() >= 4 && f.size() <= 6)) {
                     finish();
                     OrderStatus status = OrderStatus::PENDING;
                     if (!statusFromString(f[3], status)) { skippedLines++; continue; }
@@ -265,7 +278,8 @@ namespace FileHandler {
                     if (table < 1) { skippedLines++; continue; }
                     current = Order(orderId, table);
                     current.setStatus(status);
-                    if (f.size() == 5) current.setCustomer(f[4]);
+                    if (f.size() >= 5) current.setCustomer(f[4]);
+                    if (f.size() == 6) current.setStartedAt(std::max(0LL, std::stoll(f[5])));
                     haveCurrent = true;
                 }
                 else if (f[0] == "ITEM" && f.size() == 5 && haveCurrent) {
@@ -293,22 +307,15 @@ namespace FileHandler {
     // saved format:
     //   RESTAURANTHUB_WAITLIST 1
     //   name|party size      (front of the line first)
-    inline bool saveWaitlist(WaitlistManager& waitlist) {
-        ensureDataDir();
+    inline bool saveWaitlist(WaitlistManager& waitlist, bool commit = true) {
         const std::string finalName = "data/waitlist.dat";
-        const std::string tempName = "data/waitlist.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_WAITLIST 1\n";
             for (const Customer& c : waitlist.allCustomers()) {
                 out << clean(c.name) << '|' << c.partySize << '\n';
             }
-            if (!out) return false;
-        }
-
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadWaitlist(WaitlistManager& waitlist, int& skippedLines) {
@@ -340,26 +347,19 @@ namespace FileHandler {
 
     // saved format:
     //   RESTAURANTHUB_TRANSACTIONS 1
-    //   orderId|table|subtotal|tax|total|amount paid|change|tip      (oldest first;
-    //                                                                 older files without the tip still load)
-    inline bool saveTransactions(PaymentManager& payments) {
-        ensureDataDir();
+    //   orderId|table|subtotal|tax|total|amount paid|change|tip|customer   (oldest first; older files
+    //                                                                 without the tip and/or customer still load)
+    inline bool saveTransactions(PaymentManager& payments, bool commit = true) {
         const std::string finalName = "data/transactions.dat";
-        const std::string tempName = "data/transactions.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_TRANSACTIONS 1\n";
             out << std::fixed << std::setprecision(2);
             for (const Transaction& t : payments.allTransactions()) {
                 out << t.orderId << '|' << t.tableNumber << '|' << t.subtotal << '|'
-                    << t.tax << '|' << t.total << '|' << t.amountPaid << '|' << t.change << '|' << t.tip << '\n';
+                    << t.tax << '|' << t.total << '|' << t.amountPaid << '|' << t.change << '|' << t.tip << '|' << clean(t.customer) << '\n';
             }
-            if (!out) return false;
-        }
-
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadTransactions(PaymentManager& payments, int& skippedLines) {
@@ -376,7 +376,7 @@ namespace FileHandler {
             if (line.empty()) continue;
             std::vector<std::string> f = splitFields(line);
             try {
-                if (f.size() != 7 && f.size() != 8) { skippedLines++; continue; }
+                if (f.size() < 7 || f.size() > 9) { skippedLines++; continue; }
                 Transaction t;
                 t.orderId = std::stoi(f[0]);
                 t.tableNumber = std::stoi(f[1]);
@@ -385,7 +385,8 @@ namespace FileHandler {
                 t.total = std::stod(f[4]);
                 t.amountPaid = std::stod(f[5]);
                 t.change = std::stod(f[6]);
-                t.tip = (f.size() == 8) ? std::stod(f[7]) : 0.0;
+                t.tip = (f.size() >= 8) ? std::stod(f[7]) : 0.0;
+                if (f.size() == 9) t.customer = f[8];
                 if (!std::isfinite(t.subtotal) || !std::isfinite(t.tax) || !std::isfinite(t.total) ||
                     !std::isfinite(t.amountPaid) || !std::isfinite(t.change) || !std::isfinite(t.tip) ||
                     t.total < 0 || t.tip < 0) {
@@ -407,23 +408,17 @@ namespace FileHandler {
     //   RESTAURANTHUB_RESERVATIONS 1
     //   <next booking id>
     //   id|customer|table|party size|YYYY-MM-DD|hour      (earliest first)
-    inline bool saveReservations(ReservationManager& reservations) {
-        ensureDataDir();
+    inline bool saveReservations(ReservationManager& reservations, bool commit = true) {
         const std::string finalName = "data/reservations.dat";
-        const std::string tempName = "data/reservations.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_RESERVATIONS 1\n";
             out << reservations.nextIdValue() << "\n";
             for (const Reservation& r : reservations.allReservations()) {
                 out << r.id << '|' << clean(r.customer) << '|' << r.table << '|' << r.partySize << '|'
                     << formatDate(r.date) << '|' << r.hour << '\n';
             }
-            if (!out) return false;
-        }
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadReservations(ReservationManager& reservations, int& skippedLines) {
@@ -466,14 +461,9 @@ namespace FileHandler {
     //   RESTAURANTHUB_COMPLAINTS 1
     //   <next complaint id>
     //   id|customer|order id|Open or Resolved|text|reply      (oldest first)
-    inline bool saveComplaints(FeedbackManager& feedback) {
-        ensureDataDir();
+    inline bool saveComplaints(FeedbackManager& feedback, bool commit = true) {
         const std::string finalName = "data/complaints.dat";
-        const std::string tempName = "data/complaints.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_COMPLAINTS 1\n";
             out << feedback.nextComplaintIdValue() << "\n";
             for (const Complaint& c : feedback.allComplaints()) {
@@ -481,9 +471,8 @@ namespace FileHandler {
                     << (c.resolved ? "Resolved" : "Open") << '|' << clean(c.text) << '|'
                     << clean(c.resolution) << '\n';
             }
-            if (!out) return false;
-        }
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadComplaints(FeedbackManager& feedback, int& skippedLines) {
@@ -525,22 +514,16 @@ namespace FileHandler {
     //   RESTAURANTHUB_REVIEWS 1
     //   <next review id>
     //   id|customer|rating|comment      (oldest first)
-    inline bool saveReviews(FeedbackManager& feedback) {
-        ensureDataDir();
+    inline bool saveReviews(FeedbackManager& feedback, bool commit = true) {
         const std::string finalName = "data/reviews.dat";
-        const std::string tempName = "data/reviews.dat.tmp";
-
-        {
-            std::ofstream out(tempName.c_str());
-            if (!out) return false;
+        if (!stageFile(finalName, [&](std::ostream& out) {
             out << "RESTAURANTHUB_REVIEWS 1\n";
             out << feedback.nextReviewIdValue() << "\n";
             for (const Review& r : feedback.allReviews()) {
                 out << r.id << '|' << clean(r.customer) << '|' << r.rating << '|' << clean(r.comment) << '\n';
             }
-            if (!out) return false;
-        }
-        return replaceFile(tempName, finalName);
+            })) return false;
+        return !commit || commitStaged(finalName);
     }
 
     inline bool loadReviews(FeedbackManager& feedback, int& skippedLines) {
@@ -573,5 +556,23 @@ namespace FileHandler {
         }
         feedback.reserveIds(0, nextId);
         return true;
+    }
+
+    // ---------- settling a payment ----------
+
+    // Save the payment history AND the active-order list as one unit: both new files are written
+    // completely first, and only then moved into place (payments first). If anything fails while
+    // writing, neither real file is touched. If the program stops between the two moves, the next
+    // start removes any order that already has a payment (see OrderManager::dropOrdersWhere).
+    inline bool saveSettlement(PaymentManager& payments, OrderManager& orders) {
+        if (!saveTransactions(payments, false)) { discardStaged("data/transactions.dat"); return false; }
+        if (!saveOrders(orders, false)) {
+            discardStaged("data/transactions.dat");
+            discardStaged("data/orders.dat");
+            return false;
+        }
+        bool paymentsOk = commitStaged("data/transactions.dat");
+        if (!paymentsOk) { discardStaged("data/orders.dat"); return false; }
+        return commitStaged("data/orders.dat");
     }
 }
